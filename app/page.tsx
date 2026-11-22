@@ -1,69 +1,910 @@
-import Image from "next/image";
+"use client";
+
+import { useMemo, useState } from "react";
+import { compile } from "mathjs";
+import ReactMarkdown from "react-markdown";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+
+type GraphSpec = {
+  title: string;
+  functions: string[];
+  xMin: number;
+  xMax: number;
+};
+
+type Message = {
+  role: "user" | "assistant";
+  content: string;
+  graph?: GraphSpec;
+};
+
+type ChatApiResponse = {
+  reply?: string;
+  error?: string;
+};
+
+type GraphPoint = {
+  x: number;
+  y: number;
+};
+
+type GraphSeries = {
+  expression: string;
+  color: string;
+  points: (GraphPoint | null)[];
+  error?: string;
+};
+
+// ==========================================
+// MEMBACA METADATA GRAFIK DARI GEMINI
+// ==========================================
+
+function extractGraph(raw: string): {
+  content: string;
+  graph?: GraphSpec;
+} {
+  const match = raw.match(
+    /<MATHGEN_GRAPH>\s*([\s\S]*?)\s*<\/MATHGEN_GRAPH>/i
+  );
+
+  if (!match) {
+    return { content: raw };
+  }
+
+  const content = raw.replace(match[0], "").trim();
+
+  try {
+    const jsonText = match[1]
+      .trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/, "");
+
+    const data = JSON.parse(jsonText) as Record<
+      string,
+      unknown
+    >;
+
+    const functions = data.functions;
+    const xMin = data.xMin;
+    const xMax = data.xMax;
+
+    if (
+      !Array.isArray(functions) ||
+      functions.length < 1 ||
+      functions.length > 3 ||
+      !functions.every(
+        (item) =>
+          typeof item === "string" &&
+          item.length > 0 &&
+          item.length <= 140
+      )
+    ) {
+      throw new Error("Format fungsi tidak valid.");
+    }
+
+    if (
+      typeof xMin !== "number" ||
+      typeof xMax !== "number" ||
+      !Number.isFinite(xMin) ||
+      !Number.isFinite(xMax) ||
+      xMin >= xMax ||
+      Math.abs(xMin) > 1000 ||
+      Math.abs(xMax) > 1000
+    ) {
+      throw new Error("Rentang grafik tidak valid.");
+    }
+
+    return {
+      content,
+      graph: {
+        title:
+          typeof data.title === "string"
+            ? data.title.slice(0, 100)
+            : "Grafik Fungsi Matematika",
+        functions,
+        xMin,
+        xMax,
+      },
+    };
+  } catch (error) {
+    console.error("Graph metadata error:", error);
+
+    return {
+      content:
+        content +
+        "\n\nGrafik belum dapat ditampilkan karena format data grafik tidak valid.",
+    };
+  }
+}
+
+// ==========================================
+// VALIDASI DAN EVALUASI FUNGSI MATEMATIKA
+// ==========================================
+
+const ALLOWED_NAMES = new Set([
+  "x",
+  "pi",
+  "e",
+  "sin",
+  "cos",
+  "tan",
+  "asin",
+  "acos",
+  "atan",
+  "sqrt",
+  "abs",
+  "log",
+  "log10",
+  "exp",
+]);
+
+function createSafeCompiledFunction(expression: string) {
+  const normalized = expression
+    .replace(/\bX\b/g, "x")
+    .trim();
+
+  if (
+    !normalized ||
+    normalized.length > 140 ||
+    !/^[0-9A-Za-z_+\-*/^().,\s]+$/.test(normalized)
+  ) {
+    throw new Error("Format persamaan tidak didukung.");
+  }
+
+  const names =
+    normalized.match(/[A-Za-z_][A-Za-z_0-9]*/g) || [];
+
+  for (const name of names) {
+    if (!ALLOWED_NAMES.has(name.toLowerCase())) {
+      throw new Error(
+        `Simbol atau fungsi "${name}" tidak didukung.`
+      );
+    }
+  }
+
+  return compile(normalized);
+}
+
+// ==========================================
+// KOMPONEN GRAFIK SVG
+// ==========================================
+
+function MathGraph({ graph }: { graph: GraphSpec }) {
+  const COLORS = [
+    "#A78BFA",
+    "#22D3EE",
+    "#F472B6",
+  ];
+
+  const WIDTH = 720;
+  const HEIGHT = 430;
+
+  const LEFT = 68;
+  const RIGHT = 24;
+  const TOP = 28;
+  const BOTTOM = 58;
+
+  const PLOT_WIDTH = WIDTH - LEFT - RIGHT;
+  const PLOT_HEIGHT = HEIGHT - TOP - BOTTOM;
+
+  const plotData = useMemo(() => {
+    const series: GraphSeries[] = graph.functions.map(
+      (expression, index) => {
+        try {
+          const compiled =
+            createSafeCompiledFunction(expression);
+
+          const points: (GraphPoint | null)[] = [];
+
+          const SAMPLE_COUNT = 360;
+
+          for (let i = 0; i <= SAMPLE_COUNT; i++) {
+            const x =
+              graph.xMin +
+              ((graph.xMax - graph.xMin) * i) /
+                SAMPLE_COUNT;
+
+            try {
+              const result = compiled.evaluate({ x });
+              const y =
+                typeof result === "number"
+                  ? result
+                  : Number(result);
+
+              if (
+                !Number.isFinite(y) ||
+                Math.abs(y) > 10000000
+              ) {
+                points.push(null);
+              } else {
+                points.push({ x, y });
+              }
+            } catch {
+              points.push(null);
+            }
+          }
+
+          return {
+            expression,
+            color: COLORS[index],
+            points,
+          };
+        } catch (error) {
+          return {
+            expression,
+            color: COLORS[index],
+            points: [],
+            error:
+              error instanceof Error
+                ? error.message
+                : "Persamaan tidak valid.",
+          };
+        }
+      }
+    );
+
+    const yValues: number[] = [];
+
+    for (const item of series) {
+      for (const point of item.points) {
+        if (point !== null) {
+          yValues.push(point.y);
+        }
+      }
+    }
+
+    if (yValues.length === 0) {
+      return {
+        series,
+        yMin: -1,
+        yMax: 1,
+        error:
+          "Grafik tidak dapat dibuat. Periksa kembali persamaannya.",
+      };
+    }
+
+    let yMin = Math.min(...yValues);
+    let yMax = Math.max(...yValues);
+
+    const padding =
+      (yMax - yMin) * 0.12 || 1;
+
+    yMin -= padding;
+    yMax += padding;
+
+    return {
+      series,
+      yMin,
+      yMax,
+      error: undefined,
+    };
+  }, [graph]);
+
+  const { series, yMin, yMax, error } = plotData;
+
+  const xToPixel = (x: number) =>
+    LEFT +
+    ((x - graph.xMin) /
+      (graph.xMax - graph.xMin)) *
+      PLOT_WIDTH;
+
+  const yToPixel = (y: number) =>
+    TOP +
+    ((yMax - y) / (yMax - yMin)) *
+      PLOT_HEIGHT;
+
+  const xTicks = Array.from(
+    { length: 7 },
+    (_, i) =>
+      graph.xMin +
+      ((graph.xMax - graph.xMin) * i) / 6
+  );
+
+  const yTicks = Array.from(
+    { length: 6 },
+    (_, i) =>
+      yMin + ((yMax - yMin) * i) / 5
+  );
+
+  function formatNumber(value: number) {
+    return Number(value.toPrecision(4)).toString();
+  }
+
+  function createPath(
+    points: (GraphPoint | null)[]
+  ) {
+    let path = "";
+    let isDrawing = false;
+
+    for (const point of points) {
+      if (point === null) {
+        isDrawing = false;
+        continue;
+      }
+
+      const command = isDrawing ? "L" : "M";
+
+      path +=
+        `${command}${xToPixel(point.x).toFixed(2)},` +
+        `${yToPixel(point.y).toFixed(2)} `;
+
+      isDrawing = true;
+    }
+
+    return path;
+  }
+
+  const axisX =
+    graph.xMin <= 0 && graph.xMax >= 0
+      ? xToPixel(0)
+      : LEFT;
+
+  const axisY =
+    yMin <= 0 && yMax >= 0
+      ? yToPixel(0)
+      : TOP + PLOT_HEIGHT;
+
+  return (
+    <div className="mt-5 overflow-hidden rounded-2xl border border-white/10 bg-[#0B1222] p-3 sm:p-4">
+
+      <div className="mb-3">
+        <p className="text-sm font-bold text-violet-300">
+          📈 Visualisasi Grafik
+        </p>
+
+        <p className="mt-1 text-xs text-gray-400">
+          {graph.title}
+        </p>
+      </div>
+
+      {error ? (
+        <p className="rounded-xl bg-red-500/10 p-4 text-sm text-red-300">
+          {error}
+        </p>
+      ) : (
+        <svg
+          viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
+          className="h-auto w-full"
+          role="img"
+          aria-label={graph.title}
+        >
+          {/* BACKGROUND */}
+          <rect
+            x={LEFT}
+            y={TOP}
+            width={PLOT_WIDTH}
+            height={PLOT_HEIGHT}
+            rx="4"
+            fill="#080E1D"
+          />
+
+          {/* GRID DAN LABEL SUMBU X */}
+          {xTicks.map((tick, index) => (
+            <g key={`x-${index}`}>
+              <line
+                x1={xToPixel(tick)}
+                y1={TOP}
+                x2={xToPixel(tick)}
+                y2={TOP + PLOT_HEIGHT}
+                stroke="#26344A"
+                strokeWidth="1"
+              />
+
+              <text
+                x={xToPixel(tick)}
+                y={TOP + PLOT_HEIGHT + 23}
+                textAnchor="middle"
+                fill="#94A3B8"
+                fontSize="12"
+              >
+                {formatNumber(tick)}
+              </text>
+            </g>
+          ))}
+
+          {/* GRID DAN LABEL SUMBU Y */}
+          {yTicks.map((tick, index) => (
+            <g key={`y-${index}`}>
+              <line
+                x1={LEFT}
+                y1={yToPixel(tick)}
+                x2={LEFT + PLOT_WIDTH}
+                y2={yToPixel(tick)}
+                stroke="#26344A"
+                strokeWidth="1"
+              />
+
+              <text
+                x={LEFT - 10}
+                y={yToPixel(tick) + 4}
+                textAnchor="end"
+                fill="#94A3B8"
+                fontSize="12"
+              >
+                {formatNumber(tick)}
+              </text>
+            </g>
+          ))}
+
+          {/* SUMBU X DAN Y */}
+          <line
+            x1={LEFT}
+            y1={axisY}
+            x2={LEFT + PLOT_WIDTH}
+            y2={axisY}
+            stroke="#94A3B8"
+            strokeWidth="1.7"
+          />
+
+          <line
+            x1={axisX}
+            y1={TOP}
+            x2={axisX}
+            y2={TOP + PLOT_HEIGHT}
+            stroke="#94A3B8"
+            strokeWidth="1.7"
+          />
+
+          {/* LABEL SUMBU */}
+          <text
+            x={LEFT + PLOT_WIDTH}
+            y={HEIGHT - 7}
+            textAnchor="end"
+            fill="#CBD5E1"
+            fontSize="14"
+            fontWeight="bold"
+          >
+            x
+          </text>
+
+          <text
+            x="17"
+            y={TOP + PLOT_HEIGHT / 2}
+            textAnchor="middle"
+            fill="#CBD5E1"
+            fontSize="14"
+            fontWeight="bold"
+            transform={`rotate(-90 17 ${
+              TOP + PLOT_HEIGHT / 2
+            })`}
+          >
+            y
+          </text>
+
+          {/* KURVA FUNGSI */}
+          {series.map((item, index) =>
+            item.error ? null : (
+              <path
+                key={`curve-${index}`}
+                d={createPath(item.points)}
+                fill="none"
+                stroke={item.color}
+                strokeWidth="3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            )
+          )}
+        </svg>
+      )}
+
+      {/* LEGEND */}
+      <div className="mt-3 flex flex-wrap gap-4">
+        {series.map((item, index) => (
+          <div
+            key={`legend-${index}`}
+            className="flex items-center gap-2"
+          >
+            <span
+              className="h-2.5 w-2.5 rounded-full"
+              style={{
+                backgroundColor: item.color,
+              }}
+            />
+
+            <span className="text-xs text-gray-300">
+              f{index + 1}(x) = {item.expression}
+            </span>
+          </div>
+        ))}
+      </div>
+
+      {series.some((item) => item.error) && (
+        <p className="mt-3 text-xs text-red-300">
+          Sebagian persamaan tidak dapat digambar.
+          Periksa kembali fungsi yang diberikan.
+        </p>
+      )}
+
+      <p className="mt-3 text-center text-[10px] text-gray-500">
+        Grafik numerik • Sumbu trigonometri menggunakan radian
+      </p>
+
+    </div>
+  );
+}
+
+// ==========================================
+// HALAMAN UTAMA MATHGEN AI
+// ==========================================
 
 export default function Home() {
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [input, setInput] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  async function sendMessage() {
+    const question = input.trim();
+
+    if (!question || loading) return;
+
+    const updatedMessages: Message[] = [
+      ...messages,
+      { role: "user", content: question },
+    ];
+
+    setMessages(updatedMessages);
+    setInput("");
+    setLoading(true);
+
+    try {
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          message: question,
+        }),
+      });
+
+      const data =
+        (await response.json()) as ChatApiResponse;
+
+      if (!response.ok) {
+        throw new Error(
+          data.error || "Terjadi kesalahan."
+        );
+      }
+
+      if (
+        typeof data.reply !== "string" ||
+        !data.reply.trim()
+      ) {
+        throw new Error(
+          "AI tidak memberikan jawaban yang valid."
+        );
+      }
+
+      const result = extractGraph(data.reply);
+
+      setMessages([
+        ...updatedMessages,
+        {
+          role: "assistant",
+          content: result.content,
+          graph: result.graph,
+        },
+      ]);
+
+    } catch (error) {
+      setMessages([
+        ...updatedMessages,
+        {
+          role: "assistant",
+          content:
+            error instanceof Error
+              ? error.message
+              : "Tidak dapat terhubung ke AI.",
+        },
+      ]);
+
+    } finally {
+      setLoading(false);
+    }
+  }
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
+    <main className="min-h-screen bg-[#080B16] text-white">
+
+      {/* SIDEBAR */}
+      <aside className="fixed left-0 top-0 hidden h-screen w-64 border-r border-white/10 bg-[#0D1120] p-6 md:block">
+
+        <h1 className="text-2xl font-bold text-violet-400">
+          ✦ MathGen AI
+        </h1>
+
+        <p className="mt-2 text-xs text-gray-500">
+          YOUR PERSONAL MATH TUTOR
+        </p>
+
+        <button
+          type="button"
+          onClick={() => {
+            setMessages([]);
+            setInput("");
+          }}
+          disabled={loading}
+          className="mt-10 w-full rounded-xl bg-violet-600 p-3 text-sm font-semibold transition hover:bg-violet-500 disabled:opacity-40"
+        >
+          + New Chat
+        </button>
+
+        <div className="mt-10 space-y-5 text-sm text-gray-400">
+          <p>⌂ Home</p>
+          <p>▤ Riwayat Chat</p>
+          <p>✎ Latihan Soal</p>
+          <p>⚙ Pengaturan</p>
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
+
+        <div className="absolute bottom-8 left-6 text-xs text-gray-500">
+          MathGen AI v1.0
+        </div>
+      </aside>
+
+      {/* MAIN */}
+      <section className="min-h-screen md:ml-64">
+
+        {/* HEADER */}
+        <header className="flex items-center justify-between border-b border-white/10 p-5">
+
+          <span className="font-semibold">
+            MathGen AI
+          </span>
+
+          <span className="rounded-full bg-green-500/10 px-3 py-2 text-xs text-green-400">
+            ● AI Assistant
+          </span>
+
+        </header>
+
+        {/* CHAT CONTENT */}
+        <div className="mx-auto max-w-3xl px-5 py-12 pb-44">
+
+          {messages.length === 0 ? (
+
+            /* WELCOME SCREEN */
+            <div className="py-10 text-center">
+
+              <div className="mx-auto mb-6 flex h-16 w-16 items-center justify-center rounded-2xl bg-violet-600 text-3xl">
+                ∑
+              </div>
+
+              <h2 className="text-3xl font-bold md:text-4xl">
+                Belajar Matematika
+
+                <span className="block text-violet-400">
+                  Jadi Lebih Mudah.
+                </span>
+              </h2>
+
+              <p className="mt-5 text-sm leading-7 text-gray-400">
+                Tanyakan soal matematika SMP dan SMA.
+                MathGen AI akan membantu menjelaskan
+                setiap langkah penyelesaian.
+              </p>
+
+              {/* EDUCATION CARDS */}
+              <div className="mt-12 grid grid-cols-2 gap-3">
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setInput(
+                      "Bantu saya belajar matematika SMP"
+                    )
+                  }
+                  className="rounded-2xl border border-white/10 bg-white/5 p-5 text-left transition hover:bg-white/10"
+                >
+                  <span className="text-2xl">📘</span>
+
+                  <p className="mt-3 font-semibold">
+                    Matematika SMP
+                  </p>
+
+                  <p className="mt-1 text-xs text-gray-400">
+                    Kelas 7 - 9
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setInput(
+                      "Bantu saya belajar matematika SMA"
+                    )
+                  }
+                  className="rounded-2xl border border-white/10 bg-white/5 p-5 text-left transition hover:bg-white/10"
+                >
+                  <span className="text-2xl">📐</span>
+
+                  <p className="mt-3 font-semibold">
+                    Matematika SMA
+                  </p>
+
+                  <p className="mt-1 text-xs text-gray-400">
+                    Kelas 10 - 12
+                  </p>
+                </button>
+
+              </div>
+            </div>
+
+          ) : (
+
+            /* CHAT MESSAGES */
+            <div className="space-y-6">
+
+              {messages.map((msg, index) => (
+
+                <div
+                  key={index}
+                  className={`rounded-2xl p-5 ${
+                    msg.role === "user"
+                      ? "ml-6 bg-violet-700/80"
+                      : "mr-2 border border-white/10 bg-[#111729]"
+                  }`}
+                >
+
+                  <p className="mb-3 text-xs font-bold text-violet-300">
+                    {msg.role === "user"
+                      ? "KAMU"
+                      : "✦ MATHGEN AI"}
+                  </p>
+
+                  {msg.role === "assistant" ? (
+
+                    <>
+                      {/* MARKDOWN DAN RUMUS */}
+                      <div className="overflow-x-auto break-words text-sm leading-8">
+
+                        <ReactMarkdown
+                          remarkPlugins={[remarkMath]}
+                          rehypePlugins={[rehypeKatex]}
+                          components={{
+                            p: ({ children }) => (
+                              <p className="mb-3 last:mb-0">
+                                {children}
+                              </p>
+                            ),
+
+                            strong: ({ children }) => (
+                              <strong className="font-bold text-white">
+                                {children}
+                              </strong>
+                            ),
+
+                            h1: ({ children }) => (
+                              <h1 className="mb-3 mt-5 text-xl font-bold">
+                                {children}
+                              </h1>
+                            ),
+
+                            h2: ({ children }) => (
+                              <h2 className="mb-3 mt-5 text-lg font-bold">
+                                {children}
+                              </h2>
+                            ),
+
+                            h3: ({ children }) => (
+                              <h3 className="mb-2 mt-4 font-bold text-violet-300">
+                                {children}
+                              </h3>
+                            ),
+
+                            ul: ({ children }) => (
+                              <ul className="mb-3 list-disc space-y-2 pl-6">
+                                {children}
+                              </ul>
+                            ),
+
+                            ol: ({ children }) => (
+                              <ol className="mb-3 list-decimal space-y-2 pl-6">
+                                {children}
+                              </ol>
+                            ),
+
+                            li: ({ children }) => (
+                              <li className="pl-1">
+                                {children}
+                              </li>
+                            ),
+
+                            blockquote: ({ children }) => (
+                              <blockquote className="my-3 border-l-4 border-violet-500 pl-4 text-gray-300">
+                                {children}
+                              </blockquote>
+                            ),
+
+                            hr: () => (
+                              <hr className="my-5 border-white/10" />
+                            ),
+                          }}
+                        >
+                          {msg.content}
+                        </ReactMarkdown>
+
+                      </div>
+
+                      {/* GRAFIK MATEMATIKA */}
+                      {msg.graph && (
+                        <MathGraph graph={msg.graph} />
+                      )}
+                    </>
+
+                  ) : (
+
+                    <div className="whitespace-pre-wrap break-words text-sm leading-8">
+                      {msg.content}
+                    </div>
+
+                  )}
+
+                </div>
+
+              ))}
+
+              {/* LOADING */}
+              {loading && (
+                <div className="animate-pulse rounded-xl border border-white/10 bg-[#111729] p-5 text-sm text-violet-300">
+                  ✦ MathGen AI sedang berpikir...
+                </div>
+              )}
+
+            </div>
+
+          )}
+
+        </div>
+
+        {/* INPUT AREA */}
+        <div className="fixed bottom-0 left-0 right-0 border-t border-white/10 bg-[#080B16]/95 p-4 backdrop-blur md:left-64">
+
+          <div className="mx-auto max-w-3xl rounded-2xl border border-white/10 bg-[#111729] p-3">
+
+            <textarea
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  !e.shiftKey
+                ) {
+                  e.preventDefault();
+                  sendMessage();
+                }
+              }}
+              placeholder="Masukkan soal matematika..."
+              className="min-h-16 max-h-40 w-full resize-y bg-transparent p-3 text-sm outline-none placeholder:text-gray-500"
             />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
+
+            <div className="flex items-center justify-between border-t border-white/10 pt-3">
+
+              <span className="text-xs text-gray-500">
+                ✨ AI Mathematics Assistant
+              </span>
+
+              <button
+                type="button"
+                onClick={sendMessage}
+                disabled={loading || !input.trim()}
+                className="rounded-xl bg-violet-600 px-5 py-2 text-sm font-semibold transition hover:bg-violet-500 disabled:opacity-40"
+              >
+                {loading ? "Berpikir..." : "↑ Kirim"}
+              </button>
+
+            </div>
+          </div>
+
+          <p className="mt-2 text-center text-xs text-gray-600">
+            MathGen AI dapat membuat kesalahan.
+            Periksa kembali hasilnya.
+          </p>
+
         </div>
-      </main>
-    </div>
+
+      </section>
+    </main>
   );
 }
