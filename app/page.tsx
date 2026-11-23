@@ -1,10 +1,20 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import {
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from "react";
+
 import { compile } from "mathjs";
 import ReactMarkdown from "react-markdown";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
+
+// ==========================================
+// TYPES
+// ==========================================
 
 type GraphSpec = {
   title: string;
@@ -17,6 +27,7 @@ type Message = {
   role: "user" | "assistant";
   content: string;
   graph?: GraphSpec;
+  image?: string;
 };
 
 type ChatApiResponse = {
@@ -37,7 +48,19 @@ type GraphSeries = {
 };
 
 // ==========================================
-// MEMBACA METADATA GRAFIK DARI GEMINI
+// IMAGE SETTINGS
+// ==========================================
+
+const MAX_IMAGE_SIZE = 3 * 1024 * 1024;
+
+const ALLOWED_IMAGE_TYPES = [
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+];
+
+// ==========================================
+// EXTRACT GRAPH METADATA
 // ==========================================
 
 function extractGraph(raw: string): {
@@ -55,12 +78,7 @@ function extractGraph(raw: string): {
   const content = raw.replace(match[0], "").trim();
 
   try {
-    const jsonText = match[1]
-      .trim()
-      .replace(/^```(?:json)?\s*/i, "")
-      .replace(/\s*```$/, "");
-
-    const data = JSON.parse(jsonText) as Record<
+    const data = JSON.parse(match[1].trim()) as Record<
       string,
       unknown
     >;
@@ -113,13 +131,13 @@ function extractGraph(raw: string): {
     return {
       content:
         content +
-        "\n\nGrafik belum dapat ditampilkan karena format data grafik tidak valid.",
+        "\n\nGrafik belum dapat ditampilkan karena data grafik tidak valid.",
     };
   }
 }
 
 // ==========================================
-// VALIDASI DAN EVALUASI FUNGSI MATEMATIKA
+// SAFE MATH FUNCTION
 // ==========================================
 
 const ALLOWED_NAMES = new Set([
@@ -158,7 +176,7 @@ function createSafeCompiledFunction(expression: string) {
   for (const name of names) {
     if (!ALLOWED_NAMES.has(name.toLowerCase())) {
       throw new Error(
-        `Simbol atau fungsi "${name}" tidak didukung.`
+        `Fungsi "${name}" tidak didukung.`
       );
     }
   }
@@ -167,7 +185,7 @@ function createSafeCompiledFunction(expression: string) {
 }
 
 // ==========================================
-// KOMPONEN GRAFIK SVG
+// MATH GRAPH COMPONENT
 // ==========================================
 
 function MathGraph({ graph }: { graph: GraphSpec }) {
@@ -311,9 +329,7 @@ function MathGraph({ graph }: { graph: GraphSpec }) {
     return Number(value.toPrecision(4)).toString();
   }
 
-  function createPath(
-    points: (GraphPoint | null)[]
-  ) {
+  function createPath(points: (GraphPoint | null)[]) {
     let path = "";
     let isDrawing = false;
 
@@ -369,7 +385,6 @@ function MathGraph({ graph }: { graph: GraphSpec }) {
           role="img"
           aria-label={graph.title}
         >
-          {/* BACKGROUND */}
           <rect
             x={LEFT}
             y={TOP}
@@ -379,7 +394,7 @@ function MathGraph({ graph }: { graph: GraphSpec }) {
             fill="#080E1D"
           />
 
-          {/* GRID DAN LABEL SUMBU X */}
+          {/* X GRID */}
           {xTicks.map((tick, index) => (
             <g key={`x-${index}`}>
               <line
@@ -403,7 +418,7 @@ function MathGraph({ graph }: { graph: GraphSpec }) {
             </g>
           ))}
 
-          {/* GRID DAN LABEL SUMBU Y */}
+          {/* Y GRID */}
           {yTicks.map((tick, index) => (
             <g key={`y-${index}`}>
               <line
@@ -427,7 +442,7 @@ function MathGraph({ graph }: { graph: GraphSpec }) {
             </g>
           ))}
 
-          {/* SUMBU X DAN Y */}
+          {/* AXES */}
           <line
             x1={LEFT}
             y1={axisY}
@@ -446,7 +461,6 @@ function MathGraph({ graph }: { graph: GraphSpec }) {
             strokeWidth="1.7"
           />
 
-          {/* LABEL SUMBU */}
           <text
             x={LEFT + PLOT_WIDTH}
             y={HEIGHT - 7}
@@ -472,7 +486,7 @@ function MathGraph({ graph }: { graph: GraphSpec }) {
             y
           </text>
 
-          {/* KURVA FUNGSI */}
+          {/* FUNCTION CURVES */}
           {series.map((item, index) =>
             item.error ? null : (
               <path
@@ -498,9 +512,7 @@ function MathGraph({ graph }: { graph: GraphSpec }) {
           >
             <span
               className="h-2.5 w-2.5 rounded-full"
-              style={{
-                backgroundColor: item.color,
-              }}
+              style={{ backgroundColor: item.color }}
             />
 
             <span className="text-xs text-gray-300">
@@ -513,12 +525,11 @@ function MathGraph({ graph }: { graph: GraphSpec }) {
       {series.some((item) => item.error) && (
         <p className="mt-3 text-xs text-red-300">
           Sebagian persamaan tidak dapat digambar.
-          Periksa kembali fungsi yang diberikan.
         </p>
       )}
 
       <p className="mt-3 text-center text-[10px] text-gray-500">
-        Grafik numerik • Sumbu trigonometri menggunakan radian
+        Grafik numerik • Trigonometri menggunakan radian
       </p>
 
     </div>
@@ -526,7 +537,7 @@ function MathGraph({ graph }: { graph: GraphSpec }) {
 }
 
 // ==========================================
-// HALAMAN UTAMA MATHGEN AI
+// MAIN HOME
 // ==========================================
 
 export default function Home() {
@@ -534,14 +545,90 @@ export default function Home() {
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
 
-  async function sendMessage() {
+  const [selectedImage, setSelectedImage] =
+    useState<File | null>(null);
+
+  const [selectedImagePreview, setSelectedImagePreview] =
+    useState<string | null>(null);
+
+  const [uploadError, setUploadError] = useState("");
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // ========================================
+  // IMAGE SELECTION
+  // ========================================
+
+  function handleImageSelect(
+    event: ChangeEvent<HTMLInputElement>
+  ) {
+    const file = event.currentTarget.files?.[0];
+
+    event.currentTarget.value = "";
+
+    if (!file) return;
+
+    setUploadError("");
+
+    if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
+      setUploadError(
+        "Format foto harus JPG, PNG, atau WEBP."
+      );
+      return;
+    }
+
+    if (file.size > MAX_IMAGE_SIZE) {
+      setUploadError(
+        "Ukuran foto maksimal 3 MB."
+      );
+      return;
+    }
+
+    setSelectedImage(file);
+    setSelectedImagePreview(null);
+
+    const reader = new FileReader();
+
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        setSelectedImagePreview(reader.result);
+      } else {
+        setUploadError(
+          "Tidak dapat menampilkan preview foto."
+        );
+      }
+    };
+
+    reader.onerror = () => {
+      setUploadError(
+        "Gagal membaca file foto. Coba pilih ulang."
+      );
+    };
+
+    reader.readAsDataURL(file);
+  }
+
+  function clearSelectedImage() {
+    setSelectedImage(null);
+    setSelectedImagePreview(null);
+    setUploadError("");
+  }
+
+  // ========================================
+  // NORMAL TEXT CHAT
+  // ========================================
+
+  async function sendTextMessage() {
     const question = input.trim();
 
     if (!question || loading) return;
 
     const updatedMessages: Message[] = [
       ...messages,
-      { role: "user", content: question },
+      {
+        role: "user",
+        content: question,
+      },
     ];
 
     setMessages(updatedMessages);
@@ -560,7 +647,7 @@ export default function Home() {
       });
 
       const data =
-        (await response.json()) as ChatApiResponse;
+        (await response.json().catch(() => ({}))) as ChatApiResponse;
 
       if (!response.ok) {
         throw new Error(
@@ -605,6 +692,127 @@ export default function Home() {
     }
   }
 
+  // ========================================
+  // PHOTO SOLVER
+  // ========================================
+
+  async function sendPhotoMessage() {
+    if (
+      !selectedImage ||
+      !selectedImagePreview ||
+      loading
+    ) {
+      return;
+    }
+
+    const question =
+      input.trim() ||
+      "Tolong baca dan selesaikan soal matematika dari foto ini.";
+
+    const updatedMessages: Message[] = [
+      ...messages,
+      {
+        role: "user",
+        content: question,
+        image: selectedImagePreview,
+      },
+    ];
+
+    setMessages(updatedMessages);
+    setInput("");
+    setLoading(true);
+    setUploadError("");
+
+    try {
+      const formData = new FormData();
+
+      formData.append("image", selectedImage);
+      formData.append("prompt", question);
+
+      const response = await fetch("/api/solve-image", {
+        method: "POST",
+        body: formData,
+      });
+
+      const data =
+        (await response.json().catch(() => ({}))) as ChatApiResponse;
+
+      if (!response.ok) {
+        throw new Error(
+          data.error || "Photo Solver mengalami kendala."
+        );
+      }
+
+      if (
+        typeof data.reply !== "string" ||
+        !data.reply.trim()
+      ) {
+        throw new Error(
+          "AI tidak memberikan hasil analisis."
+        );
+      }
+
+      const result = extractGraph(data.reply);
+
+      setMessages([
+        ...updatedMessages,
+        {
+          role: "assistant",
+          content: result.content,
+          graph: result.graph,
+        },
+      ]);
+
+    } catch (error) {
+      setMessages([
+        ...updatedMessages,
+        {
+          role: "assistant",
+          content:
+            error instanceof Error
+              ? error.message
+              : "Tidak dapat memproses foto.",
+        },
+      ]);
+
+    } finally {
+      setLoading(false);
+      setSelectedImage(null);
+      setSelectedImagePreview(null);
+    }
+  }
+
+  // ========================================
+  // SEND HANDLER
+  // ========================================
+
+  async function sendMessage() {
+    if (loading) return;
+
+    if (selectedImage) {
+      await sendPhotoMessage();
+      return;
+    }
+
+    await sendTextMessage();
+  }
+
+  // ========================================
+  // NEW CHAT
+  // ========================================
+
+  function startNewChat() {
+    if (loading) return;
+
+    setMessages([]);
+    setInput("");
+    clearSelectedImage();
+  }
+
+  // ========================================
+  // MAIN UI
+  // ========================================
+
   return (
     <main className="min-h-screen bg-[#080B16] text-white">
 
@@ -621,10 +829,7 @@ export default function Home() {
 
         <button
           type="button"
-          onClick={() => {
-            setMessages([]);
-            setInput("");
-          }}
+          onClick={startNewChat}
           disabled={loading}
           className="mt-10 w-full rounded-xl bg-violet-600 p-3 text-sm font-semibold transition hover:bg-violet-500 disabled:opacity-40"
         >
@@ -643,7 +848,7 @@ export default function Home() {
         </div>
       </aside>
 
-      {/* MAIN */}
+      {/* MAIN CONTENT */}
       <section className="min-h-screen md:ml-64">
 
         {/* HEADER */}
@@ -659,8 +864,8 @@ export default function Home() {
 
         </header>
 
-        {/* CHAT CONTENT */}
-        <div className="mx-auto max-w-3xl px-5 py-12 pb-44">
+        {/* CHAT AREA */}
+        <div className="mx-auto max-w-3xl px-5 py-12 pb-64">
 
           {messages.length === 0 ? (
 
@@ -729,6 +934,7 @@ export default function Home() {
                 </button>
 
               </div>
+
             </div>
 
           ) : (
@@ -753,10 +959,22 @@ export default function Home() {
                       : "✦ MATHGEN AI"}
                   </p>
 
+                  {/* USER IMAGE */}
+                  {msg.image && (
+                    <div className="mb-4">
+                      <img
+                        src={msg.image}
+                        alt="Foto soal yang diunggah"
+                        className="max-h-72 w-auto max-w-full rounded-xl border border-white/10 object-contain"
+                      />
+                    </div>
+                  )}
+
                   {msg.role === "assistant" ? (
 
                     <>
-                      {/* MARKDOWN DAN RUMUS */}
+
+                      {/* MARKDOWN + KATEX */}
                       <div className="overflow-x-auto break-words text-sm leading-8">
 
                         <ReactMarkdown
@@ -827,10 +1045,11 @@ export default function Home() {
 
                       </div>
 
-                      {/* GRAFIK MATEMATIKA */}
+                      {/* GRAPH */}
                       {msg.graph && (
                         <MathGraph graph={msg.graph} />
                       )}
+
                     </>
 
                   ) : (
@@ -848,7 +1067,7 @@ export default function Home() {
               {/* LOADING */}
               {loading && (
                 <div className="animate-pulse rounded-xl border border-white/10 bg-[#111729] p-5 text-sm text-violet-300">
-                  ✦ MathGen AI sedang berpikir...
+                  ✦ MathGen AI sedang menganalisis...
                 </div>
               )}
 
@@ -863,6 +1082,73 @@ export default function Home() {
 
           <div className="mx-auto max-w-3xl rounded-2xl border border-white/10 bg-[#111729] p-3">
 
+            {/* HIDDEN FILE INPUT */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              capture="environment"
+              onChange={handleImageSelect}
+              className="hidden"
+              
+            />
+
+            {/* IMAGE PREVIEW */}
+            {selectedImage && (
+              <div className="mb-3 rounded-xl border border-violet-500/30 bg-violet-500/5 p-3">
+
+                <div className="flex items-start gap-3">
+
+                  {selectedImagePreview ? (
+                    <img
+                      src={selectedImagePreview}
+                      alt="Preview foto soal"
+                      className="h-24 w-24 rounded-lg object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-24 w-24 items-center justify-center rounded-lg bg-white/5 text-xs text-gray-400">
+                      Membaca foto...
+                    </div>
+                  )}
+
+                  <div className="min-w-0 flex-1">
+
+                    <p className="truncate text-sm font-semibold text-violet-300">
+                      {selectedImage.name}
+                    </p>
+
+                    <p className="mt-1 text-xs text-gray-400">
+                      {(selectedImage.size / 1024).toFixed(0)} KB
+                    </p>
+
+                    <p className="mt-2 text-xs text-green-400">
+                      ✓ Foto siap dianalisis
+                    </p>
+
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={clearSelectedImage}
+                    disabled={loading}
+                    className="rounded-lg px-3 py-1 text-sm text-red-300 transition hover:bg-red-500/10"
+                  >
+                    Hapus ✕
+                  </button>
+
+                </div>
+
+              </div>
+            )}
+
+            {/* UPLOAD ERROR */}
+            {uploadError && (
+              <p className="mb-3 rounded-lg bg-red-500/10 p-3 text-xs text-red-300">
+                {uploadError}
+              </p>
+            )}
+
+            {/* TEXT INPUT */}
             <textarea
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -875,26 +1161,57 @@ export default function Home() {
                   sendMessage();
                 }
               }}
-              placeholder="Masukkan soal matematika..."
-              className="min-h-16 max-h-40 w-full resize-y bg-transparent p-3 text-sm outline-none placeholder:text-gray-500"
+              placeholder={
+                selectedImage
+                  ? "Tulis instruksi tambahan (opsional)..."
+                  : "Masukkan soal matematika..."
+              }
+              disabled={loading}
+              className="min-h-16 max-h-40 w-full resize-y bg-transparent p-3 text-sm outline-none placeholder:text-gray-500 disabled:opacity-50"
             />
 
-            <div className="flex items-center justify-between border-t border-white/10 pt-3">
+            {/* BUTTONS */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3">
 
-              <span className="text-xs text-gray-500">
-                ✨ AI Mathematics Assistant
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    fileInputRef.current?.click()
+                  }
+                  disabled={loading}
+                  className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs font-medium text-gray-300 transition hover:bg-white/10 disabled:opacity-40"
+                >
+                  📷 Upload Foto
+                </button>
+
+                <span className="text-xs text-gray-500">
+                  ✨ AI Mathematics Assistant
+                </span>
+
+              </div>
 
               <button
                 type="button"
                 onClick={sendMessage}
-                disabled={loading || !input.trim()}
+                disabled={
+                  loading ||
+                  (!input.trim() && !selectedImage) ||
+                  (Boolean(selectedImage) &&
+                    !selectedImagePreview)
+                }
                 className="rounded-xl bg-violet-600 px-5 py-2 text-sm font-semibold transition hover:bg-violet-500 disabled:opacity-40"
               >
-                {loading ? "Berpikir..." : "↑ Kirim"}
+                {loading
+                  ? "Menganalisis..."
+                  : selectedImage
+                    ? "🔍 Analisis Foto"
+                    : "↑ Kirim"}
               </button>
 
             </div>
+
           </div>
 
           <p className="mt-2 text-center text-xs text-gray-600">
@@ -905,6 +1222,7 @@ export default function Home() {
         </div>
 
       </section>
+
     </main>
   );
 }
