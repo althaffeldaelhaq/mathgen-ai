@@ -839,17 +839,35 @@ export default function Home() {
         </button>
 
         <div className="mt-10 space-y-5 text-sm text-gray-400">
-  <p>⌂ Home</p>
-  <p>▤ Riwayat Chat</p>
+
+  <Link
+    href="/"
+    className="block transition hover:text-violet-400"
+  >
+    ⌂ Home
+  </Link>
+
+  <Link
+    href="/history"
+    className="block transition hover:text-violet-400"
+  >
+    ▤ Riwayat Chat
+  </Link>
 
   <Link
     href="/quiz"
-    className="block transition-colors hover:text-violet-300"
+    className="block transition hover:text-violet-400"
   >
     ✎ AI Quiz
   </Link>
 
-  <p>⚙ Pengaturan</p>
+  <Link
+    href="/settings"
+    className="block transition hover:text-violet-400"
+  >
+    ⚙ Pengaturan
+  </Link>
+
 </div>
 
         <div className="absolute bottom-8 left-6 text-xs text-gray-500">
