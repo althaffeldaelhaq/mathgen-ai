@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+
 import {
   useMemo,
   useRef,
@@ -837,11 +839,18 @@ export default function Home() {
         </button>
 
         <div className="mt-10 space-y-5 text-sm text-gray-400">
-          <p>⌂ Home</p>
-          <p>▤ Riwayat Chat</p>
-          <p>✎ Latihan Soal</p>
-          <p>⚙ Pengaturan</p>
-        </div>
+  <p>⌂ Home</p>
+  <p>▤ Riwayat Chat</p>
+
+  <Link
+    href="/quiz"
+    className="block transition-colors hover:text-violet-300"
+  >
+    ✎ AI Quiz
+  </Link>
+
+  <p>⚙ Pengaturan</p>
+</div>
 
         <div className="absolute bottom-8 left-6 text-xs text-gray-500">
           MathGen AI v1.0
@@ -939,7 +948,7 @@ export default function Home() {
 
           ) : (
 
-            /* CHAT MESSAGES */
+            /* CHAT MESSAGES VERIFIED */
             <div className="space-y-6">
 
               {messages.map((msg, index) => (
